@@ -869,6 +869,27 @@ async def test_analyze_frames_unlocks_moving_vehicle_track_for_stationary_plate(
     assert [p.text for p in kept2] == ["ABC1234"] and not suppressed2
 
 
+async def test_analyze_frames_unlocks_moving_track_for_a_format_corrected_stationary_plate():
+    """The parked plate is recorded under its corrected text, so the check uses it too."""
+    rec = _ready_recognizer(plate_formats=["de"])
+    rec._ocr_session = _RegionOcrSession("BA0123", {2: ("O", 0.05)}, True)
+    plate_filter = StationaryPlateFilter(3600)
+    parked_region = (0.10, 0.20, 0.40, 0.60)
+    moved_region = (0.55, 0.20, 0.85, 0.60)
+
+    first = await rec.analyze_frames([(1000, _frame(), [(55, parked_region)])])
+    kept, _ = plate_filter.filter_plates("gate", first.plates, now=0)
+    assert [p.text for p in kept] == ["BAO123"]
+
+    pullout = await rec.analyze_frames(
+        [(4000, _frame(), [(55, parked_region)]), (5000, _frame(), [(55, moved_region)])],
+        is_stationary=lambda p: plate_filter.is_stationary("gate", p, now=10),
+    )
+    assert pullout.frames_scanned == 2
+    kept2, suppressed2 = plate_filter.filter_plates("gate", pullout.plates, now=10)
+    assert [p.text for p in kept2] == ["BAO123"] and not suppressed2
+
+
 async def test_suppressed_stationary_plate_blocks_cross_camera_vehicle_propagation(
     tmp_path: Path, lpr_callback_server,
 ):
@@ -1440,8 +1461,54 @@ def test_format_only_applies_to_its_region():
 def test_region_needs_most_of_the_vote():
     reads = [_regional("BA0123", "Germany", alt={2: ("O", 0.05)}), _regional("BA0123", "Poland")]
     assert lpr_mod.aggregate_plate_reads(reads, _DE).text == "BA0123"
+    # Two thirds of the vote picks the German formats, so a swap the beams support applies.
     reads.append(_regional("BA0123", "Germany", alt={2: ("O", 0.05)}))
+    for read in reads:
+        read.candidates = [("BA0123", 0.9), ("BAO123", 0.895)]
     assert lpr_mod.aggregate_plate_reads(reads, _DE).text == "BAO123"
+
+
+def test_no_evidence_fix_needs_a_confident_region():
+    """Two thirds is enough to pick the formats, not to rewrite a read without evidence."""
+    mixed = [_regional("BA0123", alt={2: ("O", 0.05)}) for _ in range(2)] + [_regional("BA0123", "Poland")]
+    assert lpr_mod.aggregate_plate_reads(mixed, _DE).text == "BA0123"
+    mostly = [_regional("BA0123", alt={2: ("O", 0.05)}) for _ in range(20)] + [_regional("BA0123", "Poland")]
+    assert lpr_mod.aggregate_plate_reads(mostly, _DE).text == "BAO123"
+    # The head's own confidence counts: a lone read labelled Germany at 0.85 stays as read.
+    for plate, alt in (("BA0123", {2: ("O", 0.05)}), ("W12345A", {1: ("I", 0.05)}), ("1AB1234", {0: ("I", 0.05)})):
+        unsure = _regional(plate, alt=alt, region_confidence=0.85)
+        assert lpr_mod.aggregate_plate_reads([unsure], _DE).text == plate
+    sure = _regional("BA0123", alt={2: ("O", 0.05)}, region_confidence=0.95)
+    assert lpr_mod.aggregate_plate_reads([sure], _DE).text == "BAO123"
+
+
+def test_contested_us_read_keeps_mains_confidence():
+    """A fix the reads support is scored against the corrected text, as on main."""
+    reads = [_plate("ABC1B34", 0.85, 7) for _ in range(5)] + [_plate("ABC1834", 0.86, 7) for _ in range(4)]
+    for read in reads:
+        read.candidates = [(read.text, read.confidence)]
+    result = lpr_mod.aggregate_plate_reads(reads)
+    assert result.text == "ABC1834"
+    assert result.confidence == pytest.approx(0.792, abs=1e-3)
+    assert result.confidence < LPR_LOCK_CONFIDENCE
+
+
+@pytest.mark.parametrize(
+    ("text", "beams", "region", "expected"),
+    [
+        ("ABC1B34", {"ABC1834": 0.895}, "", "ABC1834"),  # US serial fix with a close beam
+        ("ABC1B34", {}, "", "ABC1B34"),  # no evidence, no region: left as read
+        ("AB61234", {"ABG1234": 0.895, "ABB1234": 0.895}, "", "AB61234"),  # G or B: no clear winner
+        ("ABCD234", {"ABC0234": 0.895}, "", "ABC0234"),  # D and 0 are look-alikes now
+        ("ABC1B34", {"ABC1834": 0.895}, "Canada", "ABC1B34"),  # another region: no US rules
+    ],
+)
+def test_default_us_behaviour(text, beams, region, expected):
+    """Pin the default ``[us]`` path, with and without a region label."""
+    read = _plate(text, 0.9, None)
+    read.candidates = [(text, 0.9), *beams.items()]
+    read.region, read.region_confidence = region, (0.99 if region else 0.0)
+    assert lpr_mod.aggregate_plate_reads([read]).text == expected
 
 
 def test_format_fix_keeps_the_ai_port_lock():
@@ -1504,7 +1571,7 @@ def test_ocr_region_and_char_probs_reach_the_vote(region_logits):
 
 def test_fake_ocr_without_region_leaves_region_unknown():
     read = _ready_recognizer().detect_plates_in_frame_sync(_frame())[0]
-    assert lpr_mod._plate_region([(read, 1.0)]) == ""
+    assert lpr_mod._plate_region([(read, 1.0)]) == ("", 0.0)
 
 
 async def test_aiport_uses_the_recognizer_formats(tmp_path: Path):

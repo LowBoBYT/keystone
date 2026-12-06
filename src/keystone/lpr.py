@@ -314,6 +314,9 @@ _REGION_MIN_SHARE = 0.6
 # the look-alike's share is small (median 0.06% for a correctly read O vs 0) but almost always
 # the most likely of its kind; this floor only rules out a slot that gives it nothing at all.
 _IMPLIED_MIN_PROB = 1e-4
+# That swap also needs a confident region: the reads' region confidence, averaged by vote weight
+# with reads of any other region counting as zero. The share above only picks the formats.
+_IMPLIED_MIN_REGION = 0.9
 _LETTER_SLOTS = np.array([i for i, c in enumerate(OCR_ALPHABET) if c.isalpha()])
 _DIGIT_SLOTS = np.array([i for i, c in enumerate(OCR_ALPHABET) if c.isdigit()])
 _REGION_UNKNOWN = "Unknown"
@@ -389,17 +392,23 @@ def resolve_plate_formats(keys: Iterable[str] | None) -> tuple[PlateFormat, ...]
     return tuple(PLATE_FORMATS[key] for key in normalize_plate_formats(keys))
 
 
-def _plate_region(votes: Sequence[tuple[PlateDetection, float]]) -> str:
-    """Region the OCR region head agrees on across the weighted reads, or ``""``."""
+def _plate_region(votes: Sequence[tuple[PlateDetection, float]]) -> tuple[str, float]:
+    """Region the OCR region head agrees on across the weighted reads, or ``""``.
+
+    Also return its averaged confidence: the vote-weighted region confidence, with reads that
+    name another region counting as zero.
+    """
     support: Counter[str] = Counter()
     for read, weight in votes:
         if read.region:
             support[read.region] += weight * read.region_confidence
     total = sum(weight for _, weight in votes)
     if not support or total <= 0:
-        return ""
+        return "", 0.0
     region, share = support.most_common(1)[0]
-    return region if region != _REGION_UNKNOWN and share >= _REGION_MIN_SHARE * total else ""
+    if region == _REGION_UNKNOWN or share < _REGION_MIN_SHARE * total:
+        return "", 0.0
+    return region, share / total
 
 
 def _likeliest_of_kind(row: np.ndarray, char: str) -> bool:
@@ -415,21 +424,26 @@ def _disambiguate(
     probs: np.ndarray | None,
     formats: Sequence[PlateFormat],
     region: str,
-) -> str:
+    region_confidence: float = 0.0,
+) -> tuple[str, bool]:
     """Swap one look-alike character so the text fits a configured plate format.
 
     A format whose region the OCR named is used alone. Without a region, every configured
     format applies, but only with evidence. A swap needs other reads or beam alternatives
-    close to the voted character, unless the format is complete and its region was named; then
-    the swapped-in character must be the OCR's most likely letter (or digit) at that position,
-    with at least ``_IMPLIED_MIN_PROB``. When several swaps qualify, the OCR probability (or
-    vote share) must favour one twofold.
+    close to the voted character, unless the format is complete and its region was named with
+    an averaged confidence of at least ``_IMPLIED_MIN_REGION``; then the swapped-in character
+    must be the OCR's most likely letter (or digit) at that position, with at least
+    ``_IMPLIED_MIN_PROB``. When several swaps qualify, the OCR probability (or vote share) must
+    favour one twofold.
+
+    Return the text and whether the swap came from that no-evidence path.
     """
     in_region = [f for f in formats if region in f.regions]
     active = in_region if region else list(formats)
     if not active or any(f.matches(text) for f in active):
-        return text
+        return text, False
     readings: dict[str, float] = {}
+    implied_readings: set[str] = set()
     for i, char in enumerate(text):
         top = max(slots[i].values())
         for alt in _CONFUSABLE.get(char, ""):
@@ -439,18 +453,24 @@ def _disambiguate(
             if not fits:
                 continue
             if not voted:
-                implied = region and any(f.complete for f in fits)
+                implied = (
+                    region
+                    and region_confidence >= _IMPLIED_MIN_REGION
+                    and any(f.complete for f in fits)
+                )
                 if not implied or probs is None:
                     continue
                 if not _likeliest_of_kind(probs[i], alt):
                     continue
+                implied_readings.add(corrected)
             share = slots[i][alt] / top
             evidence = float(probs[i, OCR_ALPHABET.index(alt)]) if probs is not None else share
             readings[corrected] = max(evidence, readings.get(corrected, 0.0))
     ranked = sorted(readings.values(), reverse=True)
     if len(ranked) == 1 or (len(ranked) > 1 and ranked[0] > 0 and ranked[0] >= 2 * ranked[1]):
-        return max(readings, key=readings.__getitem__)
-    return text
+        best = max(readings, key=readings.__getitem__)
+        return best, best in implied_readings
+    return text, False
 
 
 def _crop_quality(crop: Image.Image) -> float:
@@ -513,27 +533,29 @@ def _consensus(
             chars[i] = char
         slot.update(alternatives[i])
     voted = "".join(chars)
-    text = _disambiguate(
+    text, implied = _disambiguate(
         voted,
         slots,
         probs / probs_weight if probs_weight > 0 else None,
         DEFAULT_FORMATS if formats is None else formats,
-        _plate_region(votes),
+        *_plate_region(votes),
     )
+    # A no-evidence swap is an inference that every read disagrees with equally, so agreement is
+    # measured against the voted text and the swap can't cost the read its AI Port lock. A swap
+    # backed by other reads or beams is measured against the corrected text, as before.
+    reference = voted if implied else text
 
     # Keep a real observation's crop, timestamp and geometry together. Prefer an
-    # exact read, or the closest supporting frame for a reconstructed string. Agreement is
-    # measured against the voted text: a format correction is an inference, not a
-    # disagreement between frames, so it must not cost the read its AI Port lock.
+    # exact read, or the closest supporting frame for a reconstructed string.
     def matches(read: PlateDetection) -> int:
-        return sum(a == b for a, b in zip(read.text, voted, strict=True))
+        return sum(a == b for a, b in zip(read.text, reference, strict=True))
 
     best, _ = max(group, key=lambda pair: (matches(pair[0]), pair[1]))
     agreement = sum(w * matches(read) / length for read, w in group) / sum(lengths.values())
     confidence = best.confidence * agreement
     # Modest, bounded corroboration bonus for repeated independent whole-string reads.
-    exact = sum(read.text == voted for read, _ in group)
-    share = totals[voted] / sum(lengths.values())
+    exact = sum(read.text == reference for read, _ in group)
+    share = totals[reference] / sum(lengths.values())
     if exact >= 2 and share > 0.5:
         confidence = best.confidence + (1 - best.confidence) * share * min(0.45, (exact - 1) * 0.20)
     confidence = min(1.0, confidence)
@@ -1249,7 +1271,8 @@ class LicensePlateRecognizer:
                     if (
                         is_stationary is not None
                         and cur_box is not None
-                        and is_stationary(det)
+                        # Sightings are recorded under the format-corrected text.
+                        and is_stationary(aggregate_plate_reads([det], self.plate_formats) or det)
                         and _tracker_moves_later(scan_frames, idx, tid, cur_box)
                     ):
                         continue
