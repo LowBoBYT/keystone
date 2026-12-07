@@ -88,16 +88,20 @@ def protected_spans(
     yield from sorted([*literals, *titles], key=lambda match: match.start())
 
 
-def _evidence(profile: SearchLanguage, probe: str) -> int:
+def _evidence(profile: SearchLanguage, probe: str, *, visual_only: bool = False) -> int:
     """Characters of the query a profile reads as its own words or time phrases."""
     normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in probe.split())
     score = sum(len(word) for word in normalized.split() if profile.is_visual_term(word))
+    if visual_only:
+        return score
     try:
         aliases = list(profile.temporal_aliases(normalized))
     except ValueError:
         return score
     return score + sum(
-        end - start for start, end, alias in aliases if alias != normalized[start:end]
+        end - start
+        for start, end, alias in aliases
+        if alias not in {normalized[start:end], "invalid_local_date"}
     )
 
 
@@ -128,7 +132,7 @@ def select_language(
         if profile.detect_visual(probe, command_hint) or (
             not visual_only and profile.detect_temporal(probe)
         ):
-            score = _evidence(profile, probe)
+            score = _evidence(profile, probe, visual_only=visual_only)
             if score > best_score:
                 best, best_score = profile, score
     return best or LANGUAGES.get(default)

@@ -52,6 +52,9 @@ NOW = ms("2026-12-03 17:00")
         ("silbergraues Auto", "silver car"),
         ("anthrazitfarbener Wagen", "dark gray car"),
         ("Hund läuft über die STRASSE", "dog walking over the street"),
+        ("red car outside MIT", "red car outside MIT"),
+        ("person in MIT hoodie", "person in MIT hoodie"),
+        ("KİNDER", "KİNDER"),
     ],
 )
 def test_dictionary(query, expected):
@@ -174,6 +177,9 @@ def test_german_time_window(phrase, start, end):
         ("um 4 Uhr morgens", "12-03 03:55", "12-03 04:05"),
         ("um 5 Uhr abends", "12-03 16:55", "12-03 17:05"),
         ("heute Abend zwischen 9.10 und 10.10", "12-03 21:10", "12-03 22:10"),
+        ("gestern zwischen 9.10 und 10.10", "12-02 09:10", "12-02 10:10"),
+        ("heute bis 15.05", "12-03 00:00", "12-03 15:05"),
+        ("zwischen 11 Uhr nachts und 2 Uhr", "12-02 23:00", "12-03 02:00"),
         ("seit heute Morgen um 8 Uhr", "12-03 07:55", "12-03 08:05"),
         ("gestern Mittag um 1 Uhr", "12-02 12:55", "12-02 13:05"),
     ],
@@ -292,6 +298,11 @@ def test_dotted_date_range(phrase):
     assert (result["startTime"], result["endTime"]) == (ms("2026-10-01"), ms("2026-10-06"))
 
 
+def test_vom_dotted_date_range_stays_dates_with_daypart():
+    result = parse_time_window("Hund vom 7.10. bis 9.10. abends", NOW, TZ.key, language=GERMAN)
+    assert (result["startTime"], result["endTime"]) == (ms("2026-10-07"), ms("2026-10-10"))
+
+
 def test_dotted_times_are_not_a_date_range():
     """An impossible date or "Uhr" keeps "von 10.30 bis 11.45" a clock range."""
     for phrase, start, end in (
@@ -371,10 +382,18 @@ def test_clock_is_not_read_as_a_date():
         ("Auto vor 2-3-2026", GERMAN),
         ("auto voor 2-3-2026", LANGUAGES["nl"]),
         ("um 20 Uhr heute Morgen", GERMAN),
+        ("red car outside MIT yesterday", None),
+        ("person in MIT hoodie yesterday", None),
+        ("vogel 14.30", LANGUAGES["nl"]),
+        ("personen 99.9", LANGUAGES["nl"]),
     ],
 )
 def test_auto_selection(query, expected):
     assert select_language(query, "auto", "en", ()) is expected
+
+
+def test_auto_visual_only_ignores_temporal_evidence():
+    assert select_language("vogel 14.30", "auto", "en", (), visual_only=True) is LANGUAGES["nl"]
 
 
 @pytest.mark.parametrize("query", ["personne près des voitures hier", "rode auto 5 oktober"])

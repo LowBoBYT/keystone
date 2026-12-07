@@ -309,7 +309,7 @@ _CLOTHING = "|".join(
 )
 _ARTICLE_FREE = frozenset(_forms("brille hose handschuhe"))
 _WEARING = re.compile(
-    rf"\b(?:mit|trägt|tragen|trug|trugen|traegt)\s+(?:(?:einer|eine|einem|einen|ein|der|dem|den|die)\s+)?"
+    rf"\b(?P<wear>mit|trägt|tragen|trug|trugen|traegt)\s+(?:(?:einer|eine|einem|einen|ein|der|dem|den|die)\s+)?"
     rf"(?:(?P<color>{_COLORS})\s+)?(?P<item>{_CLOTHING})\b",
     re.IGNORECASE,
 )
@@ -360,14 +360,20 @@ def _reorder_relative(match: re.Match[str]) -> str:
     return " " + " ".join((*negation, match["verb"], *rest))
 
 
+def _is_mit_acronym(token: str, text: str) -> bool:
+    return token == "MIT" and any(char.islower() for char in text)
+
+
 def translate_visual(query: str) -> str:
     def wearing(match: re.Match[str]) -> str:
+        if _is_mit_acronym(match["wear"], match.string):
+            return match[0]
         # Translate the item here: the inserted English article would otherwise hide "Hut" or "Hose".
         item = match["item"].lower()
         words = ["wearing" if item in _ARTICLE_FREE else "wearing a"]
         if match["color"]:
-            words.append(_VISUAL[match["color"].lower()])
-        return " ".join((*words, _VISUAL[item]))
+            words.append(_VISUAL.get(match["color"].lower(), match["color"]))
+        return " ".join((*words, _VISUAL.get(item, match["item"])))
 
     query = _WEARING.sub(wearing, query)
 
@@ -382,7 +388,7 @@ def translate_visual(query: str) -> str:
     query = _RELATIVE.sub(_reorder_relative, query)
 
     def replace(match: re.Match[str]) -> str:
-        return match[0] if _preserve_homograph(match) else _VISUAL[_phrase(match)]
+        return match[0] if _preserve_homograph(match) else _VISUAL.get(_phrase(match), match[0])
 
     return _VISUAL_PATTERN.sub(replace, query)
 
@@ -754,14 +760,22 @@ def _dot_date(value: str) -> str:
     return f"{day} {calendar.month_name[month].lower()}"
 
 
+def _has_day_context(fields: dict[str, str | None]) -> bool:
+    return bool(
+        _context(fields)
+        or fields["weekday"]
+        or (fields["span"] and _SPANS[fields["span"]] in _DAY_SPANS)
+    )
+
+
 def _dotted_date(
-    match: re.Match[str], fields: dict[str, str | None], named_part: bool
+    match: re.Match[str], fields: dict[str, str | None], day_context: bool
 ) -> str | None:
-    """After a date preposition, "vor 03.12." is a date unless "Uhr" or a part of the day goes
-    with it: "bis 15.05 Uhr" and "heute Abend bis 9.10" are times."""
+    """After a date preposition, "vor 03.12." is a date unless "Uhr" or a day/part of the day goes
+    with it: "bis 15.05 Uhr", "heute bis 15.05" and "heute Abend bis 9.10" are times."""
     clock = fields["clock"]
     if (
-        named_part
+        day_context
         or not clock
         or fields["bound"] not in _DATE_PREPS
         or "." not in clock
@@ -777,19 +791,23 @@ def _dotted_date(
     return f"{_DATE_PREPS[fields['bound']]}{day} {calendar.month_name[month].lower()}"
 
 
-def _dotted_clocks(fields: dict[str, str | None], named_part: bool) -> bool:
-    """With a named part of the day, "heute Abend zwischen 9.10 und 10.10" names two times."""
-    return named_part and all(
-        _DOT_CLOCK.fullmatch(fields[key] or "") for key in ("first_dot", "last_dot")
-    )
+def _dotted_clocks(
+    match: re.Match[str], fields: dict[str, str | None], day_context: bool
+) -> bool:
+    """With a day or part of the day, "gestern zwischen 9.10 und 10.10" names two times, while
+    explicit date introducers ("vom 7.10. bis 9.10.") stay calendar ranges."""
+    raw = match[0]
+    if not day_context or raw.startswith("vom ") or " dem " in raw or " zum " in raw:
+        return False
+    return all(_DOT_CLOCK.fullmatch(fields[key] or "") for key in ("first_dot", "last_dot"))
 
 
-def _is_clock(match: re.Match[str], fields: dict[str, str | None], named_part: bool) -> bool:
+def _is_clock(match: re.Match[str], fields: dict[str, str | None], day_context: bool) -> bool:
     return bool(
         fields["start"]
         or fields["lone"]
-        or (fields["clock"] and not _dotted_date(match, fields, named_part))
-        or _dotted_clocks(fields, named_part)
+        or (fields["clock"] and not _dotted_date(match, fields, day_context))
+        or _dotted_clocks(match, fields, day_context)
     )
 
 
@@ -818,10 +836,14 @@ def _clock_range(fields: dict[str, str | None], context: str | None) -> str:
 
 
 def _alias(
-    query: str, match: re.Match[str], fields: dict[str, str | None], context: str | None
+    query: str,
+    match: re.Match[str],
+    fields: dict[str, str | None],
+    context: str | None,
+    day_context: bool,
 ) -> str | None:
     """Canonical English syntax for one match, or None to leave it to the native parser."""
-    if _dotted_clocks(fields, context is not None):
+    if _dotted_clocks(match, fields, day_context):
         clock_fields = {"start": fields["first_dot"], "end": fields["last_dot"]}
         return _clock_range({**clock_fields, "start_part": None, "part": None}, context)
     if fields["last_dot"]:
@@ -845,7 +867,7 @@ def _alias(
         cutoff = _AGO_CUTOFFS[fields["ago_bound"]] if fields["ago_bound"] else ""
         return f"{cutoff}{_quantity(fields['ago'])}{_UNITS[fields['ago_unit']]} ago"
     if fields["bound"]:
-        if dotted := _dotted_date(match, fields, context is not None):
+        if dotted := _dotted_date(match, fields, day_context):
             return dotted
         daypart, strict = _part(fields, "clock_part", context)
         return f"{_BOUNDS[fields['bound']]} {_clock(fields['clock'], daypart, strict=strict)}"
@@ -910,7 +932,8 @@ def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
     """Yield source spans and canonical temporal syntax over normalized whitespace tokens."""
     found = [(match, match.groupdict()) for match in _TEMPORAL_PATTERN.finditer(query)]
     parts = {part for _, fields in found if (part := _context(fields))}
-    clocks = [_is_clock(match, fields, bool(parts)) for match, fields in found]
+    day_context = any(_has_day_context(fields) for _, fields in found)
+    clocks = [_is_clock(match, fields, day_context) for match, fields in found]
     context = None
     if any(clocks):
         if len(parts) > 1:
@@ -919,11 +942,11 @@ def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
     # Without a day, "um 11 Uhr nachts" is the most recent night, as "nachts um 11 Uhr" is.
     anchored = not all(clocks)
     for (match, fields), clock in zip(found, clocks, strict=True):
-        alias = _alias(query, match, fields, context)
+        alias = _alias(query, match, fields, context, day_context)
         if alias is None:
             continue
-        own_part = fields["part"] or fields["clock_part"] or fields["lone_part"]
-        if clock and not anchored and own_part and _PARTS[own_part] == "night":
+        own_parts = (fields["start_part"], fields["part"], fields["clock_part"], fields["lone_part"])
+        if clock and not anchored and any(part and _PARTS[part] == "night" for part in own_parts):
             alias = f"recent_overnight {alias}"
         yield match.start(), match.end(), alias
 
@@ -946,6 +969,8 @@ _NAME_JOINERS = frozenset({"van", "de", "der", "den", "het", "ten", "of", "the",
 
 
 def _preserve_homograph(match: re.Match[str]) -> bool:
+    if _is_mit_acronym(match[0], match.string):
+        return True
     phrase = _phrase(match)
     left = match.string[max(0, match.start() - 24) : match.start()]
     if phrase in _ENGLISH_NOUNS and _AFTER_ENGLISH_DETERMINER.search(left):
@@ -1003,6 +1028,8 @@ def detect_visual(query: str, german_command: bool = False) -> bool:
         if _preserve_homograph(match):
             continue
         phrase = _phrase(match)
+        if phrase not in _VISUAL:
+            continue
         if phrase not in _SHARED_WORDS:
             return True
         if german_command and _VISUAL[phrase] != phrase:
