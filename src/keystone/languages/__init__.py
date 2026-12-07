@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from . import nl
+from . import de, nl
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,17 @@ LANGUAGES = {
         nl.temporal_aliases,
         nl.strip_command,
         nl.translate_visual,
+    ),
+    "de": SearchLanguage(
+        de.NAME,
+        de.detect_visual,
+        de.detect_temporal,
+        de.is_visual_term,
+        de.has_negation,
+        de.is_proper_name,
+        de.temporal_aliases,
+        de.strip_command,
+        de.translate_visual,
     ),
 }
 LANGUAGE_CODES = frozenset({"en", *LANGUAGES})
