@@ -282,7 +282,8 @@ _VISUAL_PATTERN = re.compile(
 # German nouns that are also English words, kept as typed after an English determiner.
 _ENGLISH_NOUNS = frozenset("kind hut hose tier dame helm roller transporter mantel".split())
 # These read as English unless a German word follows: "die Frau", "rote Jacke".
-_NEEDS_GERMAN_FOLLOWER = frozenset({"die", "den", "rote"})
+_NEEDS_GERMAN_FOLLOWER = frozenset({"die", "den", "des", "im", "rote", "gross", "alter"})
+_ADJECTIVE_FORMS = frozenset({"gross", "alter"})
 # English words, or German words that also read as English, are no evidence of German on their own.
 _SHARED_WORDS = frozenset(
     {
@@ -341,6 +342,10 @@ _NEGATION_WORDS = frozenset(
 )
 
 
+# Only these move with the verb; "ohne Jacke" stays with its object.
+_NOT_WORDS = frozenset(_forms(f"{_GROUPS['not']} {_GROUPS['never']}"))
+
+
 def strip_command(query: str) -> str:
     return _COMMAND.sub("", query)
 
@@ -350,8 +355,9 @@ def _reorder_relative(match: re.Match[str]) -> str:
     if not match["comma"] and words and words[0][:1].isupper():
         # Without a comma, "und die Frau läuft" is a main clause, not a relative clause.
         return match[0]
-    negation = [word for word in words[:1] if word.lower() in _NEGATION_WORDS]
-    return " " + " ".join((*negation, match["verb"], *words[len(negation) :]))
+    negation = [word for word in words if word.lower() in _NOT_WORDS]
+    rest = [word for word in words if word.lower() not in _NOT_WORDS]
+    return " " + " ".join((*negation, match["verb"], *rest))
 
 
 def translate_visual(query: str) -> str:
@@ -367,7 +373,10 @@ def translate_visual(query: str) -> str:
 
     def separable(match: re.Match[str]) -> str:
         action = "picking up" if match["verb"].lower().startswith("hol") else "dropping off"
-        return f"{action} {match['object']}"
+        words = match["object"].split()
+        # "stellt ein Paket nicht ab": the negation goes before the verb.
+        negation = [words.pop()] if words[-1].lower() in _NOT_WORDS else []
+        return " ".join((*negation, action, *words))
 
     query = _SEPARABLE.sub(separable, query)
     query = _RELATIVE.sub(_reorder_relative, query)
@@ -502,11 +511,13 @@ _SPANS = {
         "heute morgen": "this morning",
         "heute früh": "this morning",
         "heute vormittag": "this morning",
+        "heute mittag": "this afternoon",
         "heute nachmittag": "this afternoon",
         "heute abend": "this evening",
         "gestern morgen": "yesterday morning",
         "gestern früh": "yesterday morning",
         "gestern vormittag": "yesterday morning",
+        "gestern mittag": "yesterday afternoon",
         "gestern nachmittag": "yesterday afternoon",
         "gestern abend": "yesterday evening",
         **_PARTS,
@@ -530,6 +541,12 @@ _DAY_MODIFIERS = {
     "an": "on ",
     "seit": "@since ",
     "ab": "@since ",
+    "vor": "@before ",
+    "vor dem": "@before ",
+    "nach": "@after ",
+    "nach dem": "@after ",
+    "bis": "@until ",
+    "bis zum": "@until ",
     "letzten": "last ",
     "letzter": "last ",
     "vergangenen": "last ",
@@ -585,6 +602,13 @@ _DMY = (
 _SLASH_DATE = re.compile(r"[0-9]{1,2}/[0-9]{1,2}(?:/[0-9]{2,4})?")
 _WEEKDAY = _alternatives(_WEEKDAYS)
 _MONTH = _alternatives(_MONTHS)
+# Day-first dates with dots; the hour-like "14.30" or "16.00" is no valid date.
+_DOT_DATE = r"(?:0?[1-9]|[12][0-9]|3[01])\.(?:0?[1-9]|1[0-2])(?:\.(?:[0-9]{4}|[0-9]{2}))?"
+_DOT_CLOCK = re.compile(r"(?:[01]?[0-9]|2[0-3])\.[0-5][0-9]")
+_DOTTED_RANGE = (
+    rf"(?:vom|von|zwischen(?: dem)?) (?P<first_dot>{_DOT_DATE}) (?:bis(?: zum)?|und(?: dem)?) "
+    rf"(?P<last_dot>{_DOT_DATE})(?! uhr)"
+)
 _DATE_RANGE = (
     rf"(?:vom|von|zwischen(?: dem)?) (?P<first_day>[0-9]{{1,2}})(?: (?P<first_month>{_MONTH}))?"
     rf" (?:bis(?: zum)?|und(?: dem)?) (?P<last_day>[0-9]{{1,2}}) (?P<last_month>{_MONTH})"
@@ -603,12 +627,13 @@ _MONTH_DAY = (
     rf"(?P<date_year> [0-9]{{4}})?"
 )
 _MONTH_SPAN = rf"(?:im|in) (?P<span_month>{_MONTH})(?P<span_year> [0-9]{{4}})?"
-_NAMED_SPAN = rf"(?:(?P<span_prep>seit|ab) )?(?P<span>{_alternatives(_SPANS)})"
+_NAMED_SPAN = rf"(?:(?P<span_prep>seit|ab|bis|nach) )?(?P<span>{_alternatives(_SPANS)})"
 _TEMPORAL_PATTERN = re.compile(
     r"(?<!\S)(?:"
     + "|".join(
         (
             _DATE_RANGE,
+            _DOTTED_RANGE,
             _CLOCK_RANGE,
             _DURATION,
             _CLOCK_BOUND,
@@ -629,15 +654,25 @@ _TIME_WORDS = frozenset(
     for term in terms
     for word in term.split()
 )
-# Hours a clock may name in each part of the day, after a 12-hour clock moved into it.
+# The hours of a named part of the day ("heute Abend", "Montagabend"), as temporal.py checks them.
 _DAYPART_HOURS = {
+    "morning": range(5, 12),
+    "afternoon": range(12, 18),
+    "evening": range(18, 24),
+    "night": (*range(18, 24), *range(6)),
+}
+# A part after the clock only says which half of the day it means: "um 4 Uhr morgens".
+_CLOCK_PART_HOURS = {
+    **_DAYPART_HOURS,
     "morning": range(12),
     "afternoon": range(12, 19),
-    "evening": (*range(12, 24), 0),
-    "night": (*range(18, 24), *range(7)),
+    "evening": range(17, 24),
 }
+# temporal.py checks a clock against these parts when the alias marks them with @.
+_QUALIFIED_PARTS = frozenset({"morning", "afternoon", "evening"})
 _OVERNIGHT_SPANS = frozenset({"last night", "recent_overnight"})
 _DAY_SPANS = frozenset({"today", "yesterday", "2 days ago"})
+_BARE_DOTTED_DATE = re.compile(r"[0-9]{1,2}\.[0-9]{1,2}")
 
 
 def _hour_minute(value: str) -> tuple[int, int]:
@@ -651,31 +686,27 @@ def _hour_minute(value: str) -> tuple[int, int]:
     return hour, int(minute_text or 0)
 
 
-def _shift(hour: int, daypart: str | None) -> int:
-    if daypart in {"evening", "night"} and hour == 12:
-        return 0
-    if daypart in {"afternoon", "evening"} and hour < 12:
-        return hour + 12
-    if daypart == "night" and 6 <= hour < 12:
-        return hour + 12
-    return hour
-
-
-def _clock_hour(value: str, daypart: str | None) -> tuple[int, int]:
+def _clock_hour(
+    value: str, daypart: str | None, *, strict: bool = True, range_end: bool = False
+) -> tuple[int, int]:
     """Move a 12-hour clock into its part of the day; reject a clock outside it."""
     hour, minute = _hour_minute(value)
     if daypart is None:
         return hour, minute
+    hours = (_DAYPART_HOURS if strict else _CLOCK_PART_HOURS)[daypart]
+    if range_end and minute == 0:
+        # A range may end on the hour that closes it: "heute Morgen zwischen 10 und 12 Uhr".
+        hours = (*hours, (hours[-1] + 1) % 24)
     # A leading zero or an hour past 12 is an explicit 24-hour time: "heute Abend um 08:00".
     if not value.startswith("0") and hour <= 12:
-        hour = _shift(hour, daypart)
-    if hour not in _DAYPART_HOURS[daypart]:
+        hour = next((h for h in hours if h % 12 == hour % 12), hour)
+    if hour not in hours:
         raise ValueError(f"Explicit clock time conflicts with the {daypart} daypart")
     return hour, minute
 
 
-def _clock(value: str, daypart: str | None) -> str:
-    hour, minute = _clock_hour(value, daypart)
+def _clock(value: str, daypart: str | None, *, strict: bool = True) -> str:
+    hour, minute = _clock_hour(value, daypart, strict=strict)
     return f"{hour}:{minute:02d}"
 
 
@@ -699,42 +730,113 @@ def _context(fields: dict[str, str | None]) -> str | None:
     return daypart if daypart in _DAYPART_HOURS else None
 
 
-def _own_part(fields: dict[str, str | None], key: str, context: str | None) -> str | None:
-    """A clock's own part of the day ("um 8 Uhr abends"), which must agree with the span's."""
+def _part(fields: dict[str, str | None], key: str, context: str | None) -> tuple[str | None, bool]:
+    """A clock's part of the day and whether it is a named one ("heute Abend") or its own."""
     part = _PARTS[fields[key]] if fields[key] else None
     if part and context and part != context:
         raise ValueError("The search contains conflicting daypart qualifiers")
-    return part or context
+    return (context, True) if context else (part, False)
+
+
+def _qualified(alias: str) -> str:
+    """Mark a part of the day so temporal.py checks the clock against it: "yesterday @evening"."""
+    prefix, space, part = alias.rpartition(" ")
+    return f"{prefix}{space}@{part}" if part in _QUALIFIED_PARTS else alias
+
+
+def _dot_date(value: str) -> str:
+    """ "3.10.2026" as an ISO date, or "3.10" as "3 october"; raise ValueError for a bad date."""
+    day, month, *year = (int(part) for part in value.split("."))
+    if year:
+        full_year = year[0] + (2000 if year[0] < 70 else 1900) if year[0] < 100 else year[0]
+        return date(full_year, month, day).isoformat()
+    date(2000, month, day)
+    return f"{day} {calendar.month_name[month].lower()}"
+
+
+def _dotted_date(
+    match: re.Match[str], fields: dict[str, str | None], named_part: bool
+) -> str | None:
+    """After a date preposition, "vor 03.12." is a date unless "Uhr" or a part of the day goes
+    with it: "bis 15.05 Uhr" and "heute Abend bis 9.10" are times."""
+    clock = fields["clock"]
+    if (
+        named_part
+        or not clock
+        or fields["bound"] not in _DATE_PREPS
+        or "." not in clock
+        or fields["clock_part"]
+        or match[0].endswith(" uhr")
+    ):
+        return None
+    day, month = (int(part) for part in clock.split("."))
+    try:
+        date(2000, month, day)
+    except ValueError:
+        return None
+    return f"{_DATE_PREPS[fields['bound']]}{day} {calendar.month_name[month].lower()}"
+
+
+def _dotted_clocks(fields: dict[str, str | None], named_part: bool) -> bool:
+    """With a named part of the day, "heute Abend zwischen 9.10 und 10.10" names two times."""
+    return named_part and all(
+        _DOT_CLOCK.fullmatch(fields[key] or "") for key in ("first_dot", "last_dot")
+    )
+
+
+def _is_clock(match: re.Match[str], fields: dict[str, str | None], named_part: bool) -> bool:
+    return bool(
+        fields["start"]
+        or fields["lone"]
+        or (fields["clock"] and not _dotted_date(match, fields, named_part))
+        or _dotted_clocks(fields, named_part)
+    )
 
 
 def _date_prefix(prep: str | None) -> str:
     return _DATE_PREPS[prep] if prep else ""
 
 
+def _clock_range(fields: dict[str, str | None], context: str | None) -> str:
+    daypart, strict = _part(fields, "part", context)
+    end_hour, end_minute = _clock_hour(fields["end"], daypart, strict=strict, range_end=True)
+    if fields["start_part"] or strict:
+        start_part, start_strict = _part(fields, "start_part", context)
+        start_hour, start_minute = _clock_hour(fields["start"], start_part, strict=start_strict)
+    else:
+        # "zwischen 7 und 9 Uhr abends" puts both ends in the evening,
+        # "zwischen 10 und 2 Uhr nachmittags" only the end.
+        start_hour, start_minute = _hour_minute(fields["start"])
+        if daypart is not None:
+            try:
+                shifted = _clock_hour(fields["start"], daypart, strict=False)
+            except ValueError:
+                shifted = None
+            if shifted and (daypart == "night" or shifted <= (end_hour or 24, end_minute)):
+                start_hour, start_minute = shifted
+    return f"between {start_hour}:{start_minute:02d} and {end_hour}:{end_minute:02d}"
+
+
 def _alias(
     query: str, match: re.Match[str], fields: dict[str, str | None], context: str | None
 ) -> str | None:
     """Canonical English syntax for one match, or None to leave it to the native parser."""
+    if _dotted_clocks(fields, context is not None):
+        clock_fields = {"start": fields["first_dot"], "end": fields["last_dot"]}
+        return _clock_range({**clock_fields, "start_part": None, "part": None}, context)
+    if fields["last_dot"]:
+        try:
+            first, last = _dot_date(fields["first_dot"]), _dot_date(fields["last_dot"])
+        except ValueError:
+            return "invalid_local_date"
+        return f"from {first} to {last}"
     if fields["last_day"]:
         year = fields["range_year"] or ""
         last_month = _MONTHS[fields["last_month"]]
         first_month = _MONTHS[fields["first_month"]] if fields["first_month"] else last_month
         return f"from {fields['first_day']} {first_month}{year} to {fields['last_day']} {last_month}{year}"
     if fields["start"]:
-        daypart = _own_part(fields, "part", context)
-        end_hour, end_minute = _clock_hour(fields["end"], daypart)
-        if fields["start_part"] or context:
-            start_hour, start_minute = _clock_hour(
-                fields["start"], _own_part(fields, "start_part", context)
-            )
-        else:
-            # "zwischen 7 und 9 Uhr abends" puts both ends in the evening,
-            # "zwischen 10 und 2 Uhr nachmittags" only the end.
-            start_hour, start_minute = _hour_minute(fields["start"])
-            shifted = start_hour if fields["start"].startswith("0") else _shift(start_hour, daypart)
-            if daypart == "night" or (shifted, start_minute) <= (end_hour or 24, end_minute):
-                start_hour = shifted
-        return f"between {start_hour}:{start_minute:02d} and {end_hour}:{end_minute:02d}"
+        return _clock_range(fields, context)
     if fields["rolling_unit"]:
         return f"last {_quantity(fields['rolling'])}{_UNITS[fields['rolling_unit']]}"
     if fields["since_unit"]:
@@ -743,10 +845,13 @@ def _alias(
         cutoff = _AGO_CUTOFFS[fields["ago_bound"]] if fields["ago_bound"] else ""
         return f"{cutoff}{_quantity(fields['ago'])}{_UNITS[fields['ago_unit']]} ago"
     if fields["bound"]:
-        clock = _clock(fields["clock"], _own_part(fields, "clock_part", context))
-        return f"{_BOUNDS[fields['bound']]} {clock}"
+        if dotted := _dotted_date(match, fields, context is not None):
+            return dotted
+        daypart, strict = _part(fields, "clock_part", context)
+        return f"{_BOUNDS[fields['bound']]} {_clock(fields['clock'], daypart, strict=strict)}"
     if fields["lone"]:
-        return f"at {_clock(fields['lone'], _own_part(fields, 'lone_part', context))}"
+        daypart, strict = _part(fields, "lone_part", context)
+        return f"at {_clock(fields['lone'], daypart, strict=strict)}"
     if fields["first"]:
         return f"from {_WEEKDAYS[fields['first']]} to {_WEEKDAYS[fields['last']]}"
     if fields["month_name"]:
@@ -777,37 +882,50 @@ def _alias(
         return _date_prefix(fields["dmy_prep"]) + anchor
     if fields["span"]:
         alias = _SPANS[fields["span"]]
+        prep = fields["span_prep"]
         if alias == "night" and context:
             # "nachts zwischen 11 und 2 Uhr" is the most recent night.
-            alias = "recent_overnight"
-        elif context and _context(fields) and alias not in _OVERNIGHT_SPANS:
-            # The clock carries the part of the day: "gestern Abend um 8 Uhr" is yesterday at 20:00.
-            day = alias.rsplit(" ", 1)[0] if " " in alias else ""
-            alias = "today" if day in {"this", ""} else day
-        if not fields["span_prep"]:
-            return alias
-        # "seit gestern" runs to now; English reads "since last week" as that week, as before.
-        return f"@since {alias}" if alias in _DAY_SPANS else f"since {alias}"
+            return "recent_overnight"
+        if not prep or (context and alias not in _DAY_SPANS):
+            # With a clock, "seit heute Morgen um 8 Uhr" is this morning at 8.
+            return _qualified(alias)
+        if alias in _DAY_SPANS:
+            # "seit gestern" runs to now, "bis gestern" ends where yesterday begins.
+            return _DATE_PREPS[prep] + alias
+        # English reads "since last week" as that week, as before.
+        return f"since {alias}" if prep in {"seit", "ab"} else alias
     part = fields["glued"] or fields["day_part"]
     alias = _DAY_MODIFIERS.get(fields["modifier"] or "", "") + _WEEKDAYS[fields["weekday"]]
-    if part and not (context and _context(fields)):
-        alias += " " + _DAY_PARTS[part]
+    if part:
+        daypart = _DAY_PARTS[part]
+        if daypart in _QUALIFIED_PARTS:
+            alias += " @" + daypart
+        elif not (context and _context(fields)):
+            # With a clock, "Montagnacht um 11 Uhr" carries the night in the clock.
+            alias += " " + daypart
     return alias
 
 
 def temporal_aliases(query: str) -> Iterator[tuple[int, int, str]]:
     """Yield source spans and canonical temporal syntax over normalized whitespace tokens."""
     found = [(match, match.groupdict()) for match in _TEMPORAL_PATTERN.finditer(query)]
+    parts = {part for _, fields in found if (part := _context(fields))}
+    clocks = [_is_clock(match, fields, bool(parts)) for match, fields in found]
     context = None
-    if any(fields["start"] or fields["clock"] or fields["lone"] for _, fields in found):
-        parts = {part for _, fields in found if (part := _context(fields))}
+    if any(clocks):
         if len(parts) > 1:
             raise ValueError("The search contains conflicting daypart qualifiers")
         context = next(iter(parts), None)
-    for match, fields in found:
+    # Without a day, "um 11 Uhr nachts" is the most recent night, as "nachts um 11 Uhr" is.
+    anchored = not all(clocks)
+    for (match, fields), clock in zip(found, clocks, strict=True):
         alias = _alias(query, match, fields, context)
-        if alias is not None:
-            yield match.start(), match.end(), alias
+        if alias is None:
+            continue
+        own_part = fields["part"] or fields["clock_part"] or fields["lone_part"]
+        if clock and not anchored and own_part and _PARTS[own_part] == "night":
+            alias = f"recent_overnight {alias}"
+        yield match.start(), match.end(), alias
 
 
 def _phrase(match: re.Match[str]) -> str:
@@ -823,6 +941,7 @@ _ENGLISH_DETERMINER = r"(?:a|an|the|this|that|my|his|her|their|our|your)"
 _AFTER_ENGLISH_DETERMINER = re.compile(rf"\b{_ENGLISH_DETERMINER}\s+$", re.IGNORECASE)
 _AFTER_ENGLISH_I = re.compile(r"\bi\s+$", re.IGNORECASE)
 _GERMAN_NEGATION = re.compile(rf"\b{_alternatives(_NEGATION_WORDS)}\b", re.IGNORECASE)
+_FUNCTION_FORMS = frozenset(_forms(" ".join(_FUNCTION_WORDS.values())))
 _NAME_JOINERS = frozenset({"van", "de", "der", "den", "het", "ten", "of", "the", "and"})
 
 
@@ -833,11 +952,12 @@ def _preserve_homograph(match: re.Match[str]) -> bool:
         return True
     if phrase == "am" and _AFTER_ENGLISH_I.search(left):
         return True
-    if phrase in _NEEDS_GERMAN_FOLLOWER:
+    if phrase.rsplit(" ", 1)[-1] in _NEEDS_GERMAN_FOLLOWER:
         following = _NEXT_VISUAL_WORD.match(match.string, match.end())
-        return following is None or not (
-            following[1][:1].isupper() or following[1].lower() in _VISUAL
-        )
+        if following is None:
+            # A predicate adjective ends the query: "Hund ist gross".
+            return phrase not in _ADJECTIVE_FORMS
+        return not (following[1][:1].isupper() or following[1].lower() in _VISUAL)
     context = _ENGLISH_CONTEXT.get(phrase)
     return context is not None and context.match(match.string, match.end()) is not None
 
@@ -856,14 +976,22 @@ def is_proper_name(match: re.Match[str]) -> bool:
     if any(word in _TIME_WORDS for word in words):
         return False
     # German capitalises every noun, so a known camera term marks a description, not a name.
-    return not any(word in _VISUAL for word in words)
+    return not any(word in _VISUAL and word not in _FUNCTION_FORMS for word in words)
 
 
 def detect_temporal(query: str) -> bool:
     normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in query.split())
-    for start, end, alias in temporal_aliases(normalized):
+    try:
+        aliases = list(temporal_aliases(normalized))
+    except ValueError:
+        # A contradictory German time is still German; parsing reports the conflict.
+        return True
+    for start, end, alias in aliases:
         source = normalized[start:end]
-        if alias != source and not _SLASH_DATE.fullmatch(source):
+        if alias in {source, "invalid_local_date"} or _SLASH_DATE.fullmatch(source):
+            continue
+        # A bare "2.5" is a number as often as a date, so it is no evidence of German.
+        if not _BARE_DOTTED_DATE.fullmatch(source):
             return True
     return False
 

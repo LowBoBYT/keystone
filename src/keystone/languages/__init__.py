@@ -88,6 +88,19 @@ def protected_spans(
     yield from sorted([*literals, *titles], key=lambda match: match.start())
 
 
+def _evidence(profile: SearchLanguage, probe: str) -> int:
+    """Characters of the query a profile reads as its own words or time phrases."""
+    normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in probe.split())
+    score = sum(len(word) for word in normalized.split() if profile.is_visual_term(word))
+    try:
+        aliases = list(profile.temporal_aliases(normalized))
+    except ValueError:
+        return score
+    return score + sum(
+        end - start for start, end, alias in aliases if alias != normalized[start:end]
+    )
+
+
 def select_language(
     query: str,
     configured: str,
@@ -99,6 +112,9 @@ def select_language(
 ) -> SearchLanguage | None:
     if configured != "auto":
         return LANGUAGES.get(configured)
+    # Several profiles can claim shared words or dates ("5 oktober", "2-3-2026"); the one that
+    # reads more of the query wins, and the first registered one wins a tie.
+    best, best_score = None, -1
     for profile in LANGUAGES.values():
         parts = []
         end = 0
@@ -112,8 +128,10 @@ def select_language(
         if profile.detect_visual(probe, command_hint) or (
             not visual_only and profile.detect_temporal(probe)
         ):
-            return profile
-    return LANGUAGES.get(default)
+            score = _evidence(profile, probe)
+            if score > best_score:
+                best, best_score = profile, score
+    return best or LANGUAGES.get(default)
 
 
 def translate_dictionary(query: str, language: SearchLanguage, names: tuple[str, ...]) -> str:

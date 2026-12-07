@@ -35,6 +35,8 @@ NOW = ms("2026-12-03 17:00")
         ("Frau mit Hut", "woman wearing a hat"),
         ("Mann mit Brille", "man wearing glasses"),
         ("Mann mit Rucksack", "man with backpack"),
+        ("alter Hund", "old dog"),
+        ("Hund gross", "dog big"),
         ("Paketbote mit Paket", "delivery person with package"),
         ("schwarze Katzen und braune Hunde", "black cats and brown dogs"),
         ("Kinder mit gelben Rucksäcken", "children with yellow backpacks"),
@@ -65,6 +67,9 @@ def test_dictionary(query, expected):
         ("Mann und die Frau laufen", "man and the woman walking"),
         ("Paketbote stellt ein Paket ab", "delivery person dropping off a package"),
         ("Paketbote holt ein Paket ab", "delivery person picking up a package"),
+        ("Paketbote stellt ein Paket nicht ab", "delivery person not dropping off a package"),
+        ("Person, die vor der Tür nicht läuft", "person not walking in front of the door"),
+        ("Person, die ohne Jacke läuft", "person walking without jacket"),
     ],
 )
 def test_word_order(query, expected):
@@ -162,6 +167,15 @@ def test_german_time_window(phrase, start, end):
         ("nachts zwischen 11 und 2 Uhr", "12-02 23:00", "12-03 02:00"),
         ("um 12 Uhr nachts", "12-02 23:55", "12-03 00:05"),
         ("um 8.30 Uhr abends", "12-03 20:25", "12-03 20:35"),
+        ("heute Morgen zwischen 10 und 12 Uhr", "12-03 10:00", "12-03 12:00"),
+        ("um 11 Uhr nachts", "12-02 22:55", "12-02 23:05"),
+        ("zwischen 11 und 2 Uhr nachts", "12-02 23:00", "12-03 02:00"),
+        ("gestern um 11 Uhr nachts", "12-02 22:55", "12-02 23:05"),
+        ("um 4 Uhr morgens", "12-03 03:55", "12-03 04:05"),
+        ("um 5 Uhr abends", "12-03 16:55", "12-03 17:05"),
+        ("heute Abend zwischen 9.10 und 10.10", "12-03 21:10", "12-03 22:10"),
+        ("seit heute Morgen um 8 Uhr", "12-03 07:55", "12-03 08:05"),
+        ("gestern Mittag um 1 Uhr", "12-02 12:55", "12-02 13:05"),
     ],
 )
 def test_part_of_day_applies_to_the_clock(phrase, start, end):
@@ -179,6 +193,19 @@ def test_part_of_day_applies_to_the_clock(phrase, start, end):
         "heute Abend zwischen 07:00 und 21:00",
         "gestern Abend heute Morgen um 8 Uhr",
         "gestern Abend um 8 Uhr morgens",
+        "heute Abend um 12 Uhr",
+        "heute Abend um 13 Uhr",
+        "heute Abend um 14:00",
+        "heute Abend um 00:30",
+        "heute Morgen um 02:00",
+        "heute Morgen um 4 Uhr",
+        "heute Nachmittag um 18:30",
+        "gestern Abend zwischen 9 und 7 Uhr",
+        "heute Abend zwischen 23 und 9 Uhr",
+        "gestern Abend at 08:00",
+        "um 20 Uhr heute Morgen",
+        "um 9 Uhr nachmittags",
+        "um 4 Uhr abends",
     ],
 )
 def test_clock_conflicting_with_part_of_day_is_rejected(phrase):
@@ -218,6 +245,13 @@ def test_bare_numbers_are_not_clock_times(phrase, start, end):
         ("seit Montag", "2026-11-30 00:00", "2026-12-03 17:00"),
         ("bis vor 3 Tagen", "1970-01-01 00:00+00:00", "2026-11-30 00:00"),
         ("vor 3 Tagen", "2026-11-30 00:00", "2026-12-01 00:00"),
+        ("vor 03.12.", "1970-01-01 00:00+00:00", "2026-12-03 00:00"),
+        ("bis 15.05.", "1970-01-01 00:00+00:00", "2026-05-15 00:00"),
+        ("seit 03.08.", "2026-08-03 00:00", "2026-12-03 17:00"),
+        ("vor 2.10.", "1970-01-01 00:00+00:00", "2026-10-02 00:00"),
+        ("bis gestern", "1970-01-01 00:00+00:00", "2026-12-02 00:00"),
+        ("vor dem Montag", "1970-01-01 00:00+00:00", "2026-11-30 00:00"),
+        ("nach Montag", "2026-12-01 00:00", "2026-12-03 17:00"),
     ],
 )
 def test_date_cutoffs(phrase, start, end):
@@ -225,6 +259,56 @@ def test_date_cutoffs(phrase, start, end):
     result = parse_time_window(f"Hund {phrase}", NOW, TZ.key, language=GERMAN)
     assert result["visualQuery"] == "Hund"
     assert (result["startTime"], result["endTime"]) == (ms(start), ms(end))
+
+
+@pytest.mark.parametrize(
+    ("phrase", "start", "end"),
+    [
+        ("ab 14.30", "12-03 14:30", "12-03 17:00"),
+        ("bis 15.05 Uhr", "12-03 00:00", "12-03 15:05"),
+        ("um 03.12", "12-03 03:07", "12-03 03:17"),
+    ],
+)
+def test_dotted_clock_needs_uhr_after_a_date_preposition(phrase, start, end):
+    """After a date preposition "bis 15.05." is a date; Uhr, um or a bad date keep a clock."""
+    result = parse_time_window(f"Hund {phrase}", NOW, TZ.key, language=GERMAN)
+    assert result["visualQuery"] == "Hund"
+    assert (result["startTime"], result["endTime"]) == (ms(f"2026-{start}"), ms(f"2026-{end}"))
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "vom 1.10. bis 5.10.",
+        "von 1.10. bis 5.10.",
+        "zwischen dem 1.10. und dem 5.10.",
+        "vom 1.10. bis zum 5.10.",
+        "vom 01.10.2026 bis 05.10.2026",
+    ],
+)
+def test_dotted_date_range(phrase):
+    result = parse_time_window(f"Hund {phrase}", NOW, TZ.key, language=GERMAN)
+    assert result["visualQuery"] == "Hund"
+    assert (result["startTime"], result["endTime"]) == (ms("2026-10-01"), ms("2026-10-06"))
+
+
+def test_dotted_times_are_not_a_date_range():
+    """An impossible date or "Uhr" keeps "von 10.30 bis 11.45" a clock range."""
+    for phrase, start, end in (
+        ("von 10.30 bis 11.45", "10:30", "11:45"),
+        ("von 9.10 bis 10.10 Uhr", "09:10", "10:10"),
+    ):
+        result = parse_time_window(f"Hund {phrase}", NOW, TZ.key, language=GERMAN)
+        assert (result["startTime"], result["endTime"]) == (
+            ms(f"2026-12-03 {start}"),
+            ms(f"2026-12-03 {end}"),
+        )
+
+
+def test_night_after_the_clock_is_the_most_recent_night():
+    """At 17:00, "um 11 Uhr nachts" is last night, not tonight in the future."""
+    result = parse_time_window("Hund um 11 Uhr nachts", NOW, TZ.key, language=GERMAN)
+    assert result["timeTag"] == "last_night"
 
 
 def test_bare_number_after_um_stays_text():
@@ -271,10 +355,32 @@ def test_clock_is_not_read_as_a_date():
         ("Person mit Hund", GERMAN),
         ("zeig mir alles", GERMAN),
         ("rode auto gisteren", LANGUAGES["nl"]),
+        ("white van 2.5 TDI yesterday", None),
+        ("person 99.9", None),
+        ("van 14.30", None),
+        ("person in Die Hard shirt yesterday", None),
+        ("red car near Des Moines", None),
+        ("red car near Place des Arts", None),
+        ("im looking for a red car", None),
+        ("gross car", None),
+        ("alter ego", None),
+        ("Fuchs im Garten", GERMAN),
+        ("großes Auto", GERMAN),
+        ("Auto vom 2. bis 5. Oktober", GERMAN),
+        ("rotes Auto vom 2. bis 5. Oktober", GERMAN),
+        ("Auto vor 2-3-2026", GERMAN),
+        ("auto voor 2-3-2026", LANGUAGES["nl"]),
+        ("um 20 Uhr heute Morgen", GERMAN),
     ],
 )
 def test_auto_selection(query, expected):
     assert select_language(query, "auto", "en", ()) is expected
+
+
+@pytest.mark.parametrize("query", ["personne près des voitures hier", "rode auto 5 oktober"])
+def test_auto_leaves_other_languages_alone(query):
+    """German shares "des" and month names, which must not take another language's query."""
+    assert select_language(query, "auto", "en", ()) is not GERMAN
 
 
 def test_auto_default_language_can_be_german():
